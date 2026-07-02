@@ -32,8 +32,13 @@ let page = null;
 let connectedByCdp = false;
 let running = false;
 let paused = false;
+let runState = "idle";
 let progressMessage = "Idle";
 let currentLog = [];
+let activePromptNumber = null;
+let failedPromptNumber = null;
+let completedPromptNumbers = [];
+let stopRequested = false;
 
 function now() {
   return new Date().toLocaleTimeString("ko-KR", { hour12: false });
@@ -51,7 +56,11 @@ function setProgress(message) {
 }
 
 async function waitIfPaused() {
-  while (running && paused) await page.waitForTimeout(500);
+  if (stopRequested) throw new Error("Reset requested.");
+  while (running && paused) {
+    if (stopRequested) throw new Error("Reset requested.");
+    await page.waitForTimeout(500);
+  }
 }
 
 function sanitize(value) {
@@ -262,6 +271,43 @@ async function typePromptText(prompt) {
   await page.keyboard.insertText(prompt);
 }
 
+async function moveMouseAwayFromSidebar() {
+  const viewport = page.viewportSize() || { width: 1280, height: 900 };
+  await page.mouse.move(Math.max(200, viewport.width - 80), Math.max(200, viewport.height - 140)).catch(() => {});
+}
+
+async function clickLocatorReliably(locator, label) {
+  await moveMouseAwayFromSidebar();
+  await locator.scrollIntoViewIfNeeded({ timeout: 1000 }).catch(() => {});
+  try {
+    await locator.click({ timeout: 2000 });
+    return true;
+  } catch (clickError) {
+    const domClicked = await locator.evaluate((element) => {
+      element.scrollIntoView({ block: "center", inline: "center" });
+      if (element instanceof HTMLElement) {
+        element.focus({ preventScroll: true });
+        element.click();
+        return true;
+      }
+      return false;
+    }).catch(() => false);
+    if (domClicked) {
+      log(`${label} normal click was blocked. Used DOM click fallback.`);
+      return true;
+    }
+
+    const box = await locator.boundingBox().catch(() => null);
+    if (box) {
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2).catch(() => {});
+      log(`${label} normal click was blocked. Used coordinate click fallback.`);
+      return true;
+    }
+
+    throw clickError;
+  }
+}
+
 async function clickPromptCoordinateFallback() {
   return await page.evaluate(() => {
     const bottom = window.innerHeight * 0.5;
@@ -281,7 +327,7 @@ async function clickPromptCoordinateFallback() {
 }
 
 async function fillPromptBox(box, prompt) {
-  await box.click();
+  await clickLocatorReliably(box, "Prompt box");
   await typePromptText(prompt);
   await page.waitForTimeout(typingSettleMs);
   let text = (await getPromptBoxText(box)).trim();
@@ -313,6 +359,7 @@ async function clickSend() {
 
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
+    if (stopRequested) throw new Error("Reset requested.");
     await waitIfPaused();
     for (const selector of candidates) {
       const button = page.locator(selector).last();
@@ -320,7 +367,7 @@ async function clickSend() {
         const enabled = await button.isEnabled().catch(() => false);
         const visible = await button.isVisible().catch(() => false);
         if (enabled && visible) {
-          await button.click();
+          await clickLocatorReliably(button, "Send button");
           return true;
         }
       }
@@ -357,6 +404,19 @@ async function clickSendCoordinateFallback() {
   }).catch(() => false);
 }
 
+async function refreshChatGptPage(targetUrl = "") {
+  const result = await ensureChatGptPage(targetUrl);
+  if (!result.found) throw new Error("ChatGPT tab is not connected.");
+  log("Refreshing ChatGPT tab and continuing from the same prompt.");
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 45000 }).catch(async () => {
+    const url = page?.url() || targetUrl;
+    if (!url) throw new Error("ChatGPT refresh failed.");
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
+  });
+  await page.waitForTimeout(3000);
+  await page.bringToFront().catch(() => {});
+}
+
 async function countUserMessages() {
   return await page.locator("[data-message-author-role='user']").count().catch(() => 0);
 }
@@ -377,6 +437,7 @@ async function waitForPromptSent(box, beforeUserMessages) {
 async function submitPrompt(prompt) {
   let lastError = null;
   for (let attempt = 1; attempt <= promptSubmitMaxAttempts; attempt++) {
+    if (stopRequested) throw new Error("Reset requested.");
     const box = await findPromptBox();
     const beforeUserMessages = await countUserMessages();
     try {
@@ -413,19 +474,20 @@ async function countStopButtons() {
   ].join(", ")).count().catch(() => 0);
 }
 
-async function waitUntilGenerationSettles(index, total) {
+async function waitUntilGenerationSettles(promptNumber, position, total) {
   const start = Date.now();
   let stableChecks = 0;
   while (Date.now() - start < 240000) {
+    if (stopRequested) throw new Error("Reset requested.");
     await waitIfPaused();
     const elapsed = Math.floor((Date.now() - start) / 1000);
-    progressMessage = `Prompt ${index}/${total} waiting for image generation (${elapsed}s)`;
+    progressMessage = `Prompt ${promptNumber} (${position}/${total}) waiting for image generation (${elapsed}s)`;
     const stopVisible = await countStopButtons();
     if (!stopVisible) {
       stableChecks += 1;
       if (elapsed > 20 && stableChecks >= 3) return true;
       if (elapsed >= 90) {
-        log(`Prompt ${index} waited 90s. Moving to next prompt.`);
+        log(`Prompt ${promptNumber} waited 90s. Moving to next prompt.`);
         return true;
       }
     } else {
@@ -436,39 +498,88 @@ async function waitUntilGenerationSettles(index, total) {
   return false;
 }
 
-async function runAutomation({ projectName, prompts, targetUrl }) {
+async function submitPromptWithRefreshRecovery(prompt, promptNumber, position, total, targetUrl) {
+  const maxRefreshRecoveries = 2;
+  let lastError = null;
+  for (let recovery = 0; recovery <= maxRefreshRecoveries; recovery++) {
+    try {
+      if (recovery > 0) {
+        setProgress(`Prompt ${promptNumber} (${position}/${total}) refreshed. Retrying`);
+      }
+      await submitPrompt(prompt);
+      return true;
+    } catch (error) {
+      lastError = error;
+      log(`Prompt ${promptNumber} failed: ${error.message}`);
+      if (recovery >= maxRefreshRecoveries) break;
+      await refreshChatGptPage(targetUrl);
+    }
+  }
+  throw lastError || new Error(`Prompt ${promptNumber} failed.`);
+}
+
+async function runAutomation({ projectName, jobs, targetUrl }) {
   if (running) throw new Error("Already running.");
   running = true;
   paused = false;
+  runState = "running";
+  stopRequested = false;
   progressMessage = "Starting";
   currentLog = [];
+  activePromptNumber = null;
+  failedPromptNumber = null;
+  completedPromptNumbers = [];
 
   const safeProject = sanitize(projectName);
   const projectDir = path.join(outputRoot, safeProject);
   await fs.mkdir(projectDir, { recursive: true });
-  await fs.writeFile(path.join(projectDir, "prompts.txt"), prompts.join("\n\n"), "utf8");
+  await fs.writeFile(path.join(projectDir, "prompts.txt"), jobs.map((job) => `Prompt ${job.number}\n${job.text}`).join("\n\n"), "utf8");
 
   try {
     const result = await ensureChatGptPage(targetUrl);
     if (!result.found) throw new Error("ChatGPT tab is not connected.");
 
-    for (let i = 0; i < prompts.length; i++) {
+    for (let i = 0; i < jobs.length; i++) {
+      if (stopRequested) throw new Error("Reset requested.");
+      const job = jobs[i];
+      activePromptNumber = job.number;
       await waitIfPaused();
-      setProgress(`Prompt ${i + 1}/${prompts.length} typing and sending`);
-      await submitPrompt(prompts[i]);
-      setProgress(`Prompt ${i + 1}/${prompts.length} waiting for image generation`);
-      const settled = await waitUntilGenerationSettles(i + 1, prompts.length);
-      if (!settled) log(`Prompt ${i + 1} timed out.`);
-      setProgress(`Prompt ${i + 1}/${prompts.length} done. No download.`);
+      setProgress(`Prompt ${job.number} (${i + 1}/${jobs.length}) typing and sending`);
+      await submitPromptWithRefreshRecovery(job.text, job.number, i + 1, jobs.length, targetUrl);
+      setProgress(`Prompt ${job.number} (${i + 1}/${jobs.length}) waiting for image generation`);
+      const settled = await waitUntilGenerationSettles(job.number, i + 1, jobs.length);
+      if (!settled) log(`Prompt ${job.number} timed out.`);
+      setProgress(`Prompt ${job.number} (${i + 1}/${jobs.length}) done. No download.`);
+      completedPromptNumbers.push(job.number);
       await page.waitForTimeout(promptGapMs);
     }
 
+    activePromptNumber = null;
+    failedPromptNumber = null;
+    runState = "done";
     setProgress(`Done. Output folder: ${projectDir}`);
     await fs.writeFile(path.join(projectDir, "log.txt"), currentLog.slice().reverse().join("\n"), "utf8");
+  } catch (error) {
+    if (stopRequested) {
+      runState = "idle";
+      progressMessage = "Idle";
+      failedPromptNumber = null;
+    } else {
+      failedPromptNumber = activePromptNumber;
+      runState = "failed";
+      progressMessage = failedPromptNumber
+        ? `Stopped at prompt ${failedPromptNumber}: ${error.message}`
+        : `Stopped: ${error.message}`;
+      log(`ERROR: ${progressMessage}`);
+    }
   } finally {
     running = false;
     paused = false;
-    progressMessage = "Idle";
+    activePromptNumber = null;
+    if (runState === "running") {
+      runState = "idle";
+      progressMessage = "Idle";
+    }
   }
 }
 
@@ -483,15 +594,26 @@ app.post("/api/check-chatgpt", async (req, res) => {
 });
 
 app.post("/api/run", async (req, res) => {
-  const prompts = (req.body.prompts || []).map((value) => String(value || "").trim()).filter(Boolean).slice(0, maxPrompts);
-  if (!prompts.length) return res.status(400).json({ ok: false, error: "No prompts." });
-  runAutomation({ projectName: req.body.projectName, prompts, targetUrl: req.body.targetUrl }).catch((error) => log(`ERROR: ${error.message}`));
+  if (running) return res.status(409).json({ ok: false, error: "Already running." });
+  const jobs = (req.body.prompts || [])
+    .map((value, index) => ({ number: index + 1, text: String(value || "").trim() }))
+    .filter((job) => job.text)
+    .slice(0, maxPrompts);
+  if (!jobs.length) return res.status(400).json({ ok: false, error: "No prompts." });
+  runAutomation({ projectName: req.body.projectName, jobs, targetUrl: req.body.targetUrl }).catch((error) => {
+    running = false;
+    paused = false;
+    runState = "failed";
+    progressMessage = `Stopped: ${error.message}`;
+    log(`ERROR: ${progressMessage}`);
+  });
   res.json({ ok: true });
 });
 
 app.post("/api/pause", (_req, res) => {
   if (!running) return res.json({ ok: true, running, paused });
   paused = true;
+  runState = "paused";
   progressMessage = "Paused";
   log("Paused.");
   res.json({ ok: true, running, paused });
@@ -500,13 +622,36 @@ app.post("/api/pause", (_req, res) => {
 app.post("/api/resume", (_req, res) => {
   if (!running) return res.json({ ok: true, running, paused });
   paused = false;
+  runState = "running";
   progressMessage = "Resumed";
   log("Resumed.");
   res.json({ ok: true, running, paused });
 });
 
+app.post("/api/reset", (_req, res) => {
+  stopRequested = true;
+  running = false;
+  paused = false;
+  runState = "idle";
+  progressMessage = "Idle";
+  activePromptNumber = null;
+  failedPromptNumber = null;
+  completedPromptNumbers = [];
+  currentLog = [];
+  res.json({ ok: true, running, paused, runState, progressMessage });
+});
+
 app.get("/api/status", (_req, res) => {
-  res.json({ running, paused, progressMessage, log: currentLog });
+  res.json({
+    running,
+    paused,
+    runState,
+    progressMessage,
+    activePromptNumber,
+    failedPromptNumber,
+    completedPromptNumbers,
+    log: currentLog
+  });
 });
 
 app.get("/api/output-path", (_req, res) => {

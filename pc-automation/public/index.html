@@ -26,6 +26,17 @@
     .row { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
     .prompt-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .add-prompt-btn { width: 36px; min-height: 36px; padding: 0; border-radius: 8px; background: #e0f2fe; color: #0369a1; border-color: #7dd3fc; font-size: 24px; line-height: 1; display: inline-grid; place-items: center; }
+    .prompt-card { border-color: #d9e0ea; transition: border-color .15s ease, background-color .15s ease; }
+    .prompt-card-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    .prompt-card-title label { margin: 0; }
+    .prompt-card.is-active { border-color: #2563eb; background: #eff6ff; }
+    .prompt-card.is-done { border-color: #16a34a; background: #f0fdf4; }
+    .prompt-card.is-failed { border-color: #dc2626; background: #fef2f2; }
+    .prompt-card.is-active label { color: #1d4ed8; }
+    .prompt-card.is-done label { color: #15803d; }
+    .prompt-card.is-failed label { color: #b91c1c; }
+    .clear-prompt-btn { width: 32px; min-height: 32px; padding: 0; border-radius: 6px; background: #fff; color: #475467; border-color: #cbd5e1; font-size: 22px; line-height: 1; display: inline-grid; place-items: center; }
+    .clear-prompt-btn:hover { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
     .log { white-space: pre-wrap; background: #101828; color: #f9fafb; border-radius: 8px; padding: 12px; min-height: 150px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; overflow: auto; }
     .status { color: #0f766e; font-weight: 700; margin-top: 10px; }
     .muted { color: #667085; font-size: 13px; }
@@ -37,6 +48,7 @@
       main { padding: 14px; }
       .two-pane, .settings-grid, .prompt-grid { grid-template-columns: 1fr; }
       button { width: 100%; }
+      .clear-prompt-btn, .add-prompt-btn { width: 32px; }
       .controls { display: grid; }
     }
   </style>
@@ -66,7 +78,10 @@
           <strong>창 1. 프롬프트 전체 붙여넣기</strong>
           <p>컷1, 이미지1, Prompt1 같은 형식을 자동으로 읽고 오른쪽 칸에 나눕니다.</p>
         </div>
-        <button id="runBtn" type="button">프로그램 실행</button>
+        <div class="controls" style="margin-top:0;">
+          <button id="resetBtn" class="secondary" type="button">초기화</button>
+          <button id="runBtn" type="button">프로그램 실행</button>
+        </div>
       </div>
       <div class="two-pane">
         <div>
@@ -109,7 +124,7 @@
       <div class="two-pane">
         <div>
           <label for="splitImage">통합된 이미지 넣는 칸 (JPG, PNG 호환)</label>
-          <input id="splitImage" type="file" accept="image/png,image/jpeg,image/jpg,image/webp,image/*">
+          <input id="splitImage" type="file" accept="image/png,image/jpeg,image/jpg,image/webp,image/*" multiple>
           <div class="controls">
             <button id="chooseFolderBtn" class="secondary" type="button">나눠진 이미지 저장 경로 선택</button>
           </div>
@@ -165,13 +180,15 @@
   <script>
     const promptChunkSize = 20;
     const maxPrompts = 200;
+    const maxSplitImages = 10;
     const prompts = Array(promptChunkSize).fill("");
     const $ = (id) => document.getElementById(id);
     const grid = $("promptGrid");
-    let latestStatus = { running: false, paused: false, progressMessage: "대기 중" };
+    let latestStatus = { running: false, paused: false, runState: "idle", progressMessage: "Idle", activePromptNumber: null, failedPromptNumber: null, completedPromptNumbers: [] };
     let dotTick = 0;
     let splitPieces = [];
     let saveDirectoryHandle = null;
+    let autoRetryInFlight = false;
 
     function parsePrompts(raw) {
       const text = raw.replace(/\r/g, "").trim();
@@ -215,8 +232,13 @@
       grid.innerHTML = "";
       prompts.forEach((prompt, index) => {
         const panel = document.createElement("section");
+        panel.className = "prompt-card";
+        panel.dataset.promptNumber = String(index + 1);
         panel.innerHTML = `
-          <label for="prompt${index}">프롬프트 ${index + 1}</label>
+          <div class="prompt-card-title">
+            <label for="prompt${index}">프롬프트 ${index + 1}</label>
+            <button class="clear-prompt-btn" type="button" data-clear="${index}" title="Clear prompt ${index + 1}" aria-label="Clear prompt ${index + 1}">-</button>
+          </div>
           <textarea id="prompt${index}" data-index="${index}"></textarea>
         `;
         grid.appendChild(panel);
@@ -226,6 +248,53 @@
         area.addEventListener("input", (event) => {
           prompts[Number(event.target.dataset.index)] = event.target.value;
         });
+      });
+      grid.querySelectorAll("[data-clear]").forEach(button => {
+        button.addEventListener("click", (event) => {
+          clearPrompt(Number(event.currentTarget.dataset.clear));
+        });
+      });
+      applyPromptStatus();
+    }
+
+    function clearPrompt(index) {
+      prompts[index] = "";
+      const area = document.getElementById(`prompt${index}`);
+      if (area) area.value = "";
+      area?.focus();
+    }
+
+    function clearCompletedPrompts(completedPromptNumbers = []) {
+      completedPromptNumbers.forEach((number) => {
+        const index = Number(number) - 1;
+        if (index >= 0 && index < prompts.length) {
+          prompts[index] = "";
+          const area = document.getElementById(`prompt${index}`);
+          if (area) area.value = "";
+        }
+      });
+    }
+
+    function resetLocalState() {
+      autoRetryInFlight = false;
+      latestStatus = { running: false, paused: false, runState: "idle", progressMessage: "Idle", activePromptNumber: null, failedPromptNumber: null, completedPromptNumbers: [] };
+      $("sourceText").value = "";
+      prompts.fill("");
+      render();
+      $("runningText").textContent = "대기 중";
+      $("log").textContent = "아직 기록이 없습니다.";
+      updateRunButton();
+    }
+
+    function applyPromptStatus() {
+      const completed = new Set(latestStatus.completedPromptNumbers || []);
+      const active = latestStatus.activePromptNumber;
+      const failed = latestStatus.failedPromptNumber;
+      grid.querySelectorAll(".prompt-card").forEach(panel => {
+        const number = Number(panel.dataset.promptNumber);
+        panel.classList.toggle("is-done", completed.has(number));
+        panel.classList.toggle("is-active", active === number);
+        panel.classList.toggle("is-failed", failed === number);
       });
     }
 
@@ -253,15 +322,30 @@
       return json;
     }
 
-    function loadSelectedImage() {
-      const file = $("splitImage").files?.[0];
-      if (!file) throw new Error("분할할 통합 이미지를 먼저 선택하세요.");
+    function loadImageFile(file) {
       return new Promise((resolve, reject) => {
         const img = new Image();
-        img.onload = () => resolve(img);
-        img.onerror = () => reject(new Error("이미지를 읽지 못했습니다."));
-        img.src = URL.createObjectURL(file);
+        const url = URL.createObjectURL(file);
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          resolve({ img, file });
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error("이미지를 읽지 못했습니다."));
+        };
+        img.src = url;
       });
+    }
+
+    async function loadSelectedImages() {
+      const selectedFiles = [...($("splitImage").files || [])];
+      if (!selectedFiles.length) throw new Error("분할할 통합 이미지를 먼저 선택하세요.");
+      const files = selectedFiles.slice(0, maxSplitImages);
+      if (selectedFiles.length > maxSplitImages) {
+        $("splitStatus").textContent = `이미지는 ${maxSplitImages}개까지만 처리합니다.`;
+      }
+      return Promise.all(files.map(loadImageFile));
     }
 
     function ratioToNumber(value) {
@@ -282,43 +366,52 @@
     }
 
     async function buildSplitPieces() {
-      const img = await loadSelectedImage();
+      const sources = await loadSelectedImages();
       const cols = Math.max(1, Number($("splitCols").value || 1));
       const rows = Math.max(1, Number($("splitRows").value || 1));
       const gap = Math.max(0, Number($("splitGap").value || 0));
       const margin = Math.max(0, Number($("splitMargin").value || 0));
-      const cellW = Math.floor((img.naturalWidth - margin * 2 - gap * (cols - 1)) / cols);
-      const cellH = Math.floor((img.naturalHeight - margin * 2 - gap * (rows - 1)) / rows);
-      if (cellW <= 0 || cellH <= 0) throw new Error("여백 또는 간격이 너무 큽니다.");
-
       const ratio = ratioToNumber($("aspectRatio").value);
-      const crop = fitCropToRatio(cellW, cellH, ratio);
       const pieces = [];
-      for (let row = 0; row < rows; row++) {
-        for (let col = 0; col < cols; col++) {
-          const canvas = document.createElement("canvas");
-          canvas.width = crop.width;
-          canvas.height = crop.height;
-          const ctx = canvas.getContext("2d", { alpha: false });
-          ctx.imageSmoothingEnabled = false;
-          ctx.drawImage(
-            img,
-            margin + col * (cellW + gap) + crop.offsetX,
-            margin + row * (cellH + gap) + crop.offsetY,
-            crop.width,
-            crop.height,
-            0,
-            0,
-            crop.width,
-            crop.height
-          );
-          pieces.push({
-            index: pieces.length + 1,
-            width: crop.width,
-            height: crop.height,
-            blobPromise: new Promise(resolve => canvas.toBlob(resolve, "image/png")),
-            url: canvas.toDataURL("image/png")
-          });
+
+      for (const [sourceIndex, source] of sources.entries()) {
+        const img = source.img;
+        const cellW = Math.floor((img.naturalWidth - margin * 2 - gap * (cols - 1)) / cols);
+        const cellH = Math.floor((img.naturalHeight - margin * 2 - gap * (rows - 1)) / rows);
+        if (cellW <= 0 || cellH <= 0) throw new Error("여백 또는 간격이 너무 큽니다.");
+
+        const crop = fitCropToRatio(cellW, cellH, ratio);
+        let pieceIndex = 0;
+        for (let row = 0; row < rows; row++) {
+          for (let col = 0; col < cols; col++) {
+            pieceIndex += 1;
+            const canvas = document.createElement("canvas");
+            canvas.width = crop.width;
+            canvas.height = crop.height;
+            const ctx = canvas.getContext("2d", { alpha: false });
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(
+              img,
+              margin + col * (cellW + gap) + crop.offsetX,
+              margin + row * (cellH + gap) + crop.offsetY,
+              crop.width,
+              crop.height,
+              0,
+              0,
+              crop.width,
+              crop.height
+            );
+            pieces.push({
+              index: pieces.length + 1,
+              sourceIndex: sourceIndex + 1,
+              pieceIndex,
+              sourceCount: sources.length,
+              width: crop.width,
+              height: crop.height,
+              blobPromise: new Promise(resolve => canvas.toBlob(resolve, "image/png")),
+              url: canvas.toDataURL("image/png")
+            });
+          }
         }
       }
       return pieces;
@@ -332,7 +425,7 @@
         item.className = "piece";
         item.innerHTML = `
           <img src="${piece.url}" alt="분할 이미지 ${piece.index}">
-          <span>${String(piece.index).padStart(2, "0")}.png / ${piece.width}x${piece.height}</span>
+          <span>${String(piece.sourceIndex).padStart(2, "0")}-${String(piece.pieceIndex).padStart(2, "0")}.png / ${piece.width}x${piece.height}</span>
         `;
         $("splitPreview").appendChild(item);
       });
@@ -350,7 +443,9 @@
       if (!splitPieces.length) throw new Error("먼저 분할 미리보기를 실행하세요.");
       const prefix = ($("splitPrefix").value || "shorts_image").replace(/[\\/:*?"<>|]/g, "_");
       for (const piece of splitPieces) {
-        const fileName = `${prefix}_${String(piece.index).padStart(2, "0")}.png`;
+        const fileName = piece.sourceCount > 1
+          ? `${prefix}_${String(piece.sourceIndex).padStart(2, "0")}_${String(piece.pieceIndex).padStart(2, "0")}.png`
+          : `${prefix}_${String(piece.pieceIndex).padStart(2, "0")}.png`;
         const blob = await piece.blobPromise;
         if (saveDirectoryHandle) {
           await saveBlobToDirectory(blob, fileName);
@@ -375,12 +470,29 @@
         alert("프롬프트를 찾지 못했습니다.");
         return;
       }
-      prompts.fill("");
-      parsed.forEach((prompt, index) => prompts[index] = prompt);
+      let insertIndex = prompts.findIndex(prompt => !String(prompt || "").trim());
+      if (insertIndex < 0) insertIndex = prompts.length;
+      while (insertIndex + parsed.length > prompts.length && prompts.length < maxPrompts) {
+        prompts.push("");
+      }
+      parsed.slice(0, Math.max(0, prompts.length - insertIndex)).forEach((prompt, index) => {
+        prompts[insertIndex + index] = prompt;
+      });
       render();
+      document.getElementById(`prompt${insertIndex}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
 
     $("addPromptBtn").addEventListener("click", addPromptChunk);
+
+    $("resetBtn").addEventListener("click", async () => {
+      if (latestStatus.running && !confirm("실행 중인 작업을 중지하고 초기화할까요?")) return;
+      try {
+        await post("/api/reset");
+        resetLocalState();
+      } catch (error) {
+        alert(error.message);
+      }
+    });
 
     $("checkBtn").addEventListener("click", async () => {
       try {
@@ -446,11 +558,36 @@
 
     function updateRunButton() {
       if (!latestStatus.running) {
-        $("runBtn").textContent = "프로그램 실행";
+        $("runBtn").textContent = latestStatus.runState === "failed" ? "오류 후 다시 실행" : "프로그램 실행";
       } else if (latestStatus.paused) {
         $("runBtn").textContent = "재시작";
       } else {
         $("runBtn").textContent = "일시 중지";
+      }
+    }
+
+    async function autoContinueAfterFailure(status) {
+      if (autoRetryInFlight || status.running || status.runState !== "failed") return;
+      autoRetryInFlight = true;
+      try {
+        clearCompletedPrompts(status.completedPromptNumbers || []);
+        applyPromptStatus();
+        const hasRemainingPrompt = prompts.some(value => String(value || "").trim());
+        if (!hasRemainingPrompt) {
+          $("runningText").textContent = "완료";
+          return;
+        }
+        $("runningText").textContent = "오류 복구 후 자동 재실행";
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        await post("/api/run", {
+          projectName: $("projectName").value,
+          targetUrl: $("chatgptUrl").value,
+          prompts
+        });
+      } catch (error) {
+        $("log").textContent = `자동 재실행 실패: ${error.message}\n\n${$("log").textContent}`;
+      } finally {
+        autoRetryInFlight = false;
       }
     }
 
@@ -460,10 +597,11 @@
         const json = await res.json();
         latestStatus = json;
         updateRunButton();
+        applyPromptStatus();
         const dots = ".".repeat((dotTick++ % 4) + 1);
         const statusText = json.running
           ? (json.paused ? "일시 중지" : `진행 현황${dots}`)
-          : "대기 중";
+          : (json.runState === "failed" ? "오류로 중지" : "대기 중");
         $("runningText").textContent = statusText;
         const progressLine = json.running
           ? `${statusText} ${json.progressMessage || ""}`.trim()
@@ -471,6 +609,7 @@
         $("log").textContent = json.log?.length
           ? `${progressLine}\n\n${json.log.join("\n")}`
           : `${progressLine}\n\n아직 기록이 없습니다.`;
+        autoContinueAfterFailure(json);
       } catch {}
       if (!runOnce) setTimeout(poll, 700);
     }
